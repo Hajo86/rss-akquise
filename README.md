@@ -314,3 +314,10 @@ Anrufprotokoll, Angebote/One-Pager, Mailvorlagen, Termin-ICS und der Supabase-Sy
 - Test gegen einen lokalen Lead-Tool-Server: in der Browser-Konsole `rss_keys.ltUrl` auf
   `http://127.0.0.1:8787` setzen (siehe `lead-tool/server/README.md`, Tests mit `pytest`).
 - Alte Supabase-Daten werden nicht migriert; der JSON-Export (Setup) bleibt als Sicherung.
+
+## v77: Firmensuche folgt dem GPS, Neu orten, offene Fotos sichtbar (02.12.2026)
+- **Firmensuche:** früher nur einmal je Erfassung beim allerersten (oft groben) Fix. Jetzt erst ab ±60 m (nach 12 s ab ±200 m), neu nach 40 m Bewegung oder deutlich besserem Fix, höchstens 6 Auto-Suchen je Erfassung. Von Hand gewählte oder getippte Firma wird nie überschrieben; mit Foto und gefundener Firma wandert die Suche nicht mehr mit.
+- **Stufen:** Google Places 90 m, dann 250 m; unter 3 Treffern kommt die OSM-Liste `data/firmen-stade.json` dazu (2.128 Betriebe LK Stade, Stand 02.12.2026, © OpenStreetMap-Mitwirkende, ODbL). Offline nur OSM.
+- **Neu orten:** GPS-Pille oder Knopf „Neu orten und Firma neu suchen“ setzt GPS und Firmensuche zurück, Fotos bleiben. Hängt GPS 20 s: „App neu starten (Fotos bleiben)“ legt die Erfassung samt Fotos in `sessionStorage` und lädt neu. Ersetzt das Ab- und Anmelden.
+- **Hinweise:** roter Kasten in Heute und Erfassen „x Erfassungen mit y Fotos noch nicht im Lead-Tool“; auf dem iPhone außerhalb der Home-Bildschirm-App ein Hinweis (Safari darf Daten nach 7 Tagen löschen). `navigator.storage.persist()` beim Start. Nachsenden alle 90 s jetzt für alle nicht übertragenen, nicht nur `pending`.
+- **Fahrplan:** S3 neu (Harsefeld → Stade Hansestraße/Am Bullenhof/Altländer/Freiburger Str., Bützfleth nur bei Zeit), Termine S1/S2/S3 bis Januar 2027 (Januar hochgerechnet).

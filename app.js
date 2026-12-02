@@ -81,7 +81,7 @@ var FRAKTION = {
   gelb:      { label:'Gelb',     sw:'#e8c400' }
 };
 var VOLUMEN = [120,240,660,1100];
-var APP_VERSION = 'v76 · Feldgerät: Übertragung ans Lead-Tool, CRM/Angebot/Supabase entfernt';
+var APP_VERSION = 'v77 · Firmensuche folgt dem GPS, Neu orten, OSM-Firmen Stade, Hinweis offene Fotos';
 var WD = ['Sonntag','Montag','Dienstag','Mittwoch','Donnerstag','Freitag','Samstag'];
 // Places-Typen, die fast nie Gewerbekunden mit Tonne sind -> aus Route ausblenden
 var STOP_EXCLUDE = ['bus_stop','transit_station','locality','political','park','school',
@@ -155,7 +155,8 @@ function freshDraft(){
            behaelter:[{fraktion:'restmuell',volumen:1100,anzahl:1}], rhythmus:'14t', rabatt:0.10,
            entsorger_logo:true, entsorger:'', notiz:'', analyzing:false, labelScanning:false,
            preset:null, fromStop:false,               // fromStop = aus Route-Stop (springt nach Speichern zu „Heute")
-           companyState:'idle', companyCands:null, companyMsg:'', showCands:false };
+           companyState:'idle', companyCands:null, companyMsg:'', showCands:false,
+           gpsStart:Date.now(), lookupLat:null, lookupLng:null, lookupAcc:null, lookupAt:0, lookupN:0 };
   // preset = { firmenname, adresse, telefon, website, place_id, ortsteil }
 }
 
@@ -477,9 +478,8 @@ function getGPS(draft){
   if(!gpsCommon(draft)){ render(); return; }
   draft.gpsState='wait'; render();
   navigator.geolocation.getCurrentPosition(function(p){
-    var first=(draft.companyState==='idle');
     gpsOk(draft,p); render();
-    if(first) maybeLookupCompany(draft);   // Firma direkt beim ersten Fix ziehen
+    maybeLookupCompany(draft);             // sucht nur, wenn der Fix taugt (siehe maybeLookupCompany)
   }, function(e){
     if(e && (e.code===3 || e.code===2)){
       navigator.geolocation.getCurrentPosition(function(p){ gpsOk(draft,p); render(); },
@@ -493,10 +493,9 @@ function rearmGPSWatch(draft){
   if(S.watchId!=null){ try{ navigator.geolocation.clearWatch(S.watchId); }catch(e){} S.watchId=null; }
   try{
     S.watchId=navigator.geolocation.watchPosition(function(p){
-      var first=(draft.companyState==='idle');
       gpsOk(draft,p);
       if(S.tab==='erfassen') updateGpsPill(draft);   // nur die Pille – kein Full-Render (kein Flackern)
-      if(first) maybeLookupCompany(draft);
+      maybeLookupCompany(draft);
     }, function(e){
       if(draft.gpsState!=='ok'){ gpsFail(draft,e); if(S.tab==='erfassen') updateGpsPill(draft); }  // laufenden Fix bei Aussetzern behalten
     }, { enableHighAccuracy:true, timeout:20000, maximumAge:0 });
@@ -511,6 +510,7 @@ function refreshFix(draft){
   navigator.geolocation.getCurrentPosition(function(p){
     S.gpsRefreshing=false; gpsOk(draft,p);
     if(S.tab==='erfassen') updateGpsPill(draft);
+    maybeLookupCompany(draft);
     rearmGPSWatch(draft);
   }, function(){
     S.gpsRefreshing=false; rearmGPSWatch(draft);
@@ -551,10 +551,16 @@ function updateGpsPill(draft){
   var txt = draft.gpsState==='ok' ? ('GPS ±'+draft.accuracy+' m · '+age)
           : draft.gpsState==='err' ? ('GPS: '+(draft.gpsMsg||'nicht verfügbar'))
           : 'GPS wird ermittelt…';
-  if(draft.gpsState==='ok') txt+=' · TIPPEN für neuen Fix';
+  if(draft.gpsState==='ok' && draft.accuracy>60) txt+=' · UNGENAU';
+  if(draft.gpsState==='ok') txt+=' · TIPPEN = neu orten';
   else if(draft.gpsState!=='ok') txt+=' · TIPPEN zum Aktivieren';
+  if(draft.gpsState==='ok' && draft.accuracy>60) el.className='gps err';
   el.innerHTML='<span class="dot"></span>'+esc(txt);
+  var ns=document.getElementById('gpsneustart');
+  if(ns) ns.hidden = !gpsHaengt(draft);
 }
+// GPS hängt: Fehler oder 20 s nach dem Start noch kein Fix -> „App neu starten“ anbieten
+function gpsHaengt(d){ return d.gpsState==='err' || (d.gpsState!=='ok' && Date.now()-(d.gpsStart||0)>20000); }
 
 /* ---------- Google APIs ---------- */
 async function placesNearby(lat,lng,radius,max,includedTypes){
@@ -603,20 +609,64 @@ async function placesSearchText(query,lat,lng,radius,max){
    Sobald ein GPS-Fix da ist, holen wir die nächstgelegenen Betriebe und
    zeigen die Firma schon VOR dem Speichern an – änderbar per Auswahl/Freitext.
    Nur EIN Places-Call pro Draft (Kosten), zusätzlich manuell auslösbar. */
+/* v77: Früher lief die Auto-Suche nur EINMAL je Erfassung, beim allerersten Fix.
+   Der ist im Auto oft grob (Funkzelle, 100 m+ daneben) -> keine/falsche Firma, und
+   danach suchte die App nie wieder (nur Ab-/Anmelden half, weil das eine neue
+   Erfassung startet). Jetzt: erst bei brauchbarer Genauigkeit suchen, neu suchen
+   nach 40 m Bewegung oder deutlich besserem Fix, solange nichts von Hand gewählt ist. */
+var LOOKUP_MAX=6;                           // Auto-Suchen je Erfassung (Places kostet)
+function distM(a,b,c,d){ var x=(d-b)*Math.PI/180*Math.cos((a+c)/2*Math.PI/180), y=(c-a)*Math.PI/180; return Math.sqrt(x*x+y*y)*6371000; }
 function maybeLookupCompany(draft){
-  if(draft.companyState!=='idle') return;   // pro Draft nur einmal automatisch
-  lookupCompany(draft);
+  if(!draft || draft.fromStop || draft.lat==null || draft.companyState==='loading') return;
+  if(draft.preset && (draft.preset._manual || draft.preset._picked)) return;   // von Hand gewählt/getippt: nie überschreiben
+  if(draft.photoBlob && draft.companyState==='ok') return;                     // Foto + Firma stehen: nicht mehr wandern
+  var acc=draft.accuracy||9999, wait=Date.now()-(draft.gpsStart||0);
+  if(acc>60 && !(wait>12000 && acc<=200)) return;                              // erst ab brauchbarem Fix
+  if(draft.lookupN>=LOOKUP_MAX) return;
+  if(draft.lookupLat!=null){
+    var moved=distM(draft.lookupLat,draft.lookupLng,draft.lat,draft.lng);
+    var better=draft.lookupAcc>60 && acc<=draft.lookupAcc/2;
+    if(moved<40 && !better) return;
+    if(Date.now()-draft.lookupAt<8000) return;
+  }
+  lookupCompany(draft,{auto:true});
 }
-async function lookupCompany(draft){
+// Firmenliste aus OpenStreetMap (data/firmen-stade.json): Rückfall, wenn Google nichts kennt oder offline
+var OSM_FIRMEN=null;
+async function osmFirmen(){
+  if(OSM_FIRMEN) return OSM_FIRMEN;
+  try{ var r=await fetch('data/firmen-stade.json'); OSM_FIRMEN=(await r.json()).f||[]; }catch(e){ OSM_FIRMEN=[]; }
+  return OSM_FIRMEN;
+}
+async function osmNearby(lat,lng,radius,max){
+  var all=await osmFirmen();
+  return all.map(function(f){ return {f:f, m:distM(lat,lng,f[1],f[2])}; })
+    .filter(function(x){ return x.m<=radius; })
+    .sort(function(a,b){ return a.m-b.m; }).slice(0,max)
+    .map(function(x){ var f=x.f; return { place_id:'', firmenname:f[0], adresse:f[3]||'', telefon:'', website:'',
+      typ:'OSM · '+Math.round(x.m)+' m'+(f[4]?(' · '+f[4]):''), primaryType:'', lat:f[1], lng:f[2], osm:true }; });
+}
+async function lookupCompany(draft,opt){
+  opt=opt||{};
   if(draft.lat==null){ toast('Erst GPS aktivieren'); return; }
-  if(!S.keys.google){ draft.companyState='err'; draft.companyMsg='Kein Google-Key (Setup)'; render(); return; }
-  if(!S.online){ draft.companyState='err'; draft.companyMsg='Offline – Firma später im Lead'; render(); return; }
-  draft.companyState='loading'; render();
+  draft.lookupLat=draft.lat; draft.lookupLng=draft.lng; draft.lookupAcc=draft.accuracy||9999;
+  draft.lookupAt=Date.now(); draft.lookupN=(draft.lookupN||0)+1;
+  var useGoogle=!!(S.keys.google && S.online);
+  draft.companyState='loading'; if(opt.auto) safeRender(); else render();
   try{
-    var cands=await placesNearby(draft.lat,draft.lng,90,6);
-    cands=cands.filter(function(p){ return p.firmenname && STOP_EXCLUDE.indexOf(p.primaryType)<0; });
+    var cands=[];
+    if(useGoogle){
+      var ok=function(p){ return p.firmenname && STOP_EXCLUDE.indexOf(p.primaryType)<0; };
+      cands=(await placesNearby(draft.lat,draft.lng,90,8)).filter(ok);
+      if(!cands.length) cands=(await placesNearby(draft.lat,draft.lng,250,10)).filter(ok);   // Gewerbegebiet: Eingang oft weiter weg
+    }
+    if(cands.length<3){                                       // Google kennt viele Betriebe nicht -> OSM dazu
+      var seen={}; cands.forEach(function(c){ seen[c.firmenname.toLowerCase()]=1; });
+      (await osmNearby(draft.lat,draft.lng,250,8)).forEach(function(c){ if(!seen[c.firmenname.toLowerCase()]) cands.push(c); });
+    }
     draft.companyCands=cands;
-    if(cands.length && !(draft.preset&&draft.preset._manual)){
+    if(!useGoogle && !cands.length){ draft.companyState='err'; draft.companyMsg=S.online?'Kein Google-Key (Setup)':'Offline und nichts in der Firmenliste – Namen eintippen'; safeRender(); return; }
+    if(cands.length && !(draft.preset&&(draft.preset._manual||draft.preset._picked))){
       var c=cands[0];
       draft.preset={ firmenname:c.firmenname, adresse:c.adresse, telefon:c.telefon||'',
                      website:c.website||'', place_id:c.place_id, ortsteil:(draft.preset&&draft.preset.ortsteil)||'' };
@@ -628,8 +678,72 @@ async function lookupCompany(draft){
 function pickDraftCompany(i){
   var d=S.draft, c=d.companyCands&&d.companyCands[i]; if(!c) return;
   d.preset={ firmenname:c.firmenname, adresse:c.adresse, telefon:c.telefon||'',
-             website:c.website||'', place_id:c.place_id, ortsteil:(d.preset&&d.preset.ortsteil)||'' };
+             website:c.website||'', place_id:c.place_id, ortsteil:(d.preset&&d.preset.ortsteil)||'', _picked:true };
   d.showCands=false; render();
+}
+
+/* ---------- Neu orten / Neustart ohne Datenverlust (v77) ----------
+   Ersetzt das Ab- und Anmelden: GPS neu, Firmensuche neu, Fotos bleiben.
+   Hilft das nicht (iPhone liefert nach Bildschirmsperre manchmal gar nichts mehr),
+   lädt „App neu starten“ die Seite neu und stellt die Erfassung samt Fotos wieder her. */
+function neuOrten(){
+  var d=S.draft; if(!d) return;
+  stopGPSWatch(); d.gpsState='wait'; d.gpsTime=null; d.gpsStart=Date.now();
+  if(!(d.preset&&(d.preset._manual||d.preset._picked)) && !d.fromStop){
+    d.companyState='idle'; d.lookupLat=null; d.lookupN=0;
+  }
+  startGPSWatch(d); render(); toast('Standort wird neu ermittelt…');
+}
+function blobToDataURL(b){ return new Promise(function(res,rej){ var fr=new FileReader(); fr.onload=function(){res(fr.result);}; fr.onerror=rej; fr.readAsDataURL(b); }); }
+async function neustartMitEntwurf(){
+  var d=S.draft;
+  try{
+    if(d && (d.photoBlob || (d.extraPhotos&&d.extraPhotos.length) || d.notiz || (d.preset&&d.preset.firmenname))){
+      var c={}; for(var k in d){ if(k!=='photoBlob' && k!=='extraPhotos' && k.charAt(0)!=='_') c[k]=d[k]; }
+      c._foto = d.photoBlob ? await blobToDataURL(d.photoBlob) : null;
+      c._extra = [];
+      for(var i=0;i<(d.extraPhotos||[]).length;i++) c._extra.push({tag:d.extraPhotos[i].tag, url:await blobToDataURL(d.extraPhotos[i].blob)});
+      sessionStorage.setItem('rss_entwurf', JSON.stringify(c));
+    }
+  }catch(e){ toast('Zu viele Fotos zum Zwischenspeichern: erst „Lead speichern“, dann neu starten'); return; }
+  location.reload();
+}
+async function entwurfWiederherstellen(){
+  var raw=null; try{ raw=sessionStorage.getItem('rss_entwurf'); sessionStorage.removeItem('rss_entwurf'); }catch(e){}
+  if(!raw) return false;
+  try{
+    var c=JSON.parse(raw), d=freshDraft();
+    for(var k in c){ if(k.charAt(0)!=='_') d[k]=c[k]; }
+    d.photoBlob = c._foto ? await (await fetch(c._foto)).blob() : null;
+    d.extraPhotos=[];
+    for(var i=0;i<(c._extra||[]).length;i++) d.extraPhotos.push({tag:c._extra[i].tag, blob:await (await fetch(c._extra[i].url)).blob()});
+    d.gpsState='wait'; d.gpsTime=null; d.gpsStart=Date.now(); d.companyState=(d.preset&&d.preset.firmenname)?'ok':'idle'; d.lookupLat=null; d.lookupN=0;
+    S.draft=d; S.tab='erfassen'; toast('Erfassung mit Fotos wiederhergestellt');
+    return true;
+  }catch(e){ toast('Erfassung konnte nicht wiederhergestellt werden'); return false; }
+}
+
+/* ---------- Hinweise: nicht übertragen / Speicher (v77) ---------- */
+function istHomeApp(){ return window.navigator.standalone===true || (window.matchMedia && matchMedia('(display-mode: standalone)').matches); }
+function istIOS(){ return /iPhone|iPad|iPod/.test(navigator.userAgent); }
+function hinweisBanner(){
+  var h='';
+  var offen=S.leads.filter(function(l){ return l.sync_state!=='synced'; });
+  if(offen.length){
+    var nf=0; offen.forEach(function(l){ if(l.photoBlob&&!l.foto_ok) nf++; (l.photos||[]).forEach(function(_,i){ if(!(l.fotos_ok&&l.fotos_ok[i])) nf++; }); });
+    h+='<div style="border:2px solid var(--hot);padding:10px 12px;margin-bottom:12px">'+
+      '<div style="font-weight:800;font-size:14px;color:var(--hot)">⚠ '+offen.length+' Erfassung'+(offen.length>1?'en':'')+(nf?(' mit '+nf+' Foto'+(nf>1?'s':'')):'')+' noch nicht im Lead-Tool</div>'+
+      (ltOn() ? ('<div class="note" style="margin-top:4px">'+(S.online?'Mit Netz wird automatisch nachgesendet.':'Offline: wird nachgesendet, sobald Netz da ist.')+
+                 (S.lastSyncError?(' <b style="color:var(--hot)">'+esc(S.lastSyncError)+'</b>'):'')+'</div>'+
+                 '<button class="chip" data-act="sync" style="margin-top:8px">Jetzt übertragen</button>')
+              : '<div class="note" style="margin-top:4px">Gerät ist nicht mit dem Lead-Tool verbunden: Setup → „Mit Lead-Tool verbinden“.</div>')+
+    '</div>';
+  }
+  if(istIOS() && !istHomeApp()){
+    h+='<div style="border:1.5px solid var(--ink);padding:10px 12px;margin-bottom:12px;font-size:12px;font-weight:600">'+
+      'Bitte die App über das Symbol auf dem Home-Bildschirm öffnen (Teilen → „Zum Home-Bildschirm“). Im Safari darf das iPhone nicht übertragene Fotos nach 7 Tagen löschen.</div>';
+  }
+  return h;
 }
 
 /* ---------- Anreicherung (offline-first Outbox) ---------- */
@@ -843,7 +957,8 @@ function renderErfassen(){
   var gpsTxt = d.gpsState==='ok' ? ('GPS ±'+d.accuracy+' m · '+gpsAgeText(d))
             : d.gpsState==='err' ? ('GPS: '+(d.gpsMsg||'nicht verfügbar'))
             : 'GPS wird ermittelt…';
-  var gpsHint = d.gpsState==='ok' ? ' · TIPPEN für neuen Fix' : ' · TIPPEN zum Aktivieren';
+  if(d.gpsState==='ok' && d.accuracy>60){ gpsCls='err'; gpsTxt+=' · UNGENAU'; }
+  var gpsHint = d.gpsState==='ok' ? ' · TIPPEN = neu orten' : ' · TIPPEN zum Aktivieren';
 
   // Route-Stop-Banner bleibt oben; die Auto-Firma zeigen wir unten im Firma-Block.
   var preBanner = (d.preset && d.fromStop) ?
@@ -865,6 +980,7 @@ function renderErfassen(){
   '<div class="screen">'+
     '<h1 class="t">Tonne<br>erfassen</h1>'+
     '<div class="sub">Foto → GPS → Firma (automatisch) → Tonnen prüfen → speichern.<br>Oder: <b>Behälter-Aufkleber scannen/hochladen</b> → Adresse &amp; Firma automatisch.</div>'+
+    hinweisBanner()+
     savedBanner+
     preBanner+
 
@@ -906,6 +1022,7 @@ function renderErfassen(){
         '<input type="file" accept="image/*" data-act="scanlabel" style="display:none"'+(d.labelScanning?' disabled':'')+'/></label>') : '')+
 
     '<div class="gps '+gpsCls+'" data-act="gps"><span class="dot"></span>'+esc(gpsTxt+gpsHint)+'</div>'+
+    '<button id="gpsneustart" class="cta ghost" data-act="neustart" style="margin-top:8px"'+(gpsHaengt(d)?'':' hidden')+'>↻ GPS hängt: App neu starten (Fotos bleiben)</button>'+
     (d.gpsState==='err' ?
       ('<div class="note" style="border:1.5px solid var(--hot);padding:10px 12px;margin-top:0">'+
         '<b>Standort in Chrome freigeben:</b><br>'+
@@ -982,7 +1099,8 @@ function firmaBlock(d){
       '<button class="chip" data-act="togglecands">'+(d.showCands?'Auswahl schließen':'Andere Firma ('+d.companyCands.length+')')+'</button>':
       '<button class="chip" data-act="findco"'+(hasGps?'':' disabled')+'>'+(st==='loading'?'… sucht':'🔎 Firma am Standort')+'</button>')+
     '<button class="chip" data-act="clearco">✎ Felder leeren</button>'+
-    '</div>';
+    '</div>'+
+    '<button class="chip" data-act="neuorten" style="margin-top:8px;width:100%">📍 Neu orten und Firma neu suchen</button>';
 
   return head+'<div style="margin-bottom:8px">'+status+fields+candList+buttons+'</div>';
 }
@@ -1470,7 +1588,7 @@ function renderReminderOverlay(){
 function renderHeute(){
   var fu='';
   if(!S.route){
-    $app.innerHTML='<div class="screen"><h1 class="t">Heute</h1>'+ fu + fahrplanBlock() +
+    $app.innerHTML='<div class="screen"><h1 class="t">Heute</h1>'+ hinweisBanner() + fu + fahrplanBlock() +
       '<div class="sub">Abfuhrkalender wird geladen…</div>'+
       '<div class="empty"><div class="big">Keine Routendaten</div>'+
       '<div class="sm">Beim Offline-Erststart die App einmal online öffnen, damit der Kalender lädt.</div></div></div>';
@@ -1510,7 +1628,7 @@ function renderHeute(){
   var selLbl = sel===today ? ('heute · '+dateLabel(sel)) : dateLabel(sel);
 
   $app.innerHTML='<div class="screen">'+
-    '<h1 class="t">Heute</h1>'+ fu + fahrplanBlock() +
+    '<h1 class="t">Heute</h1>'+ hinweisBanner() + fu + fahrplanBlock() +
     '<button class="cta ghost" data-act="openreminder" style="margin:0 0 10px">▤ Übersicht · alle Gemeinden</button>'+
     gemSel+
     '<div class="sub">'+esc(S.route.gemeinde)+' · '+esc(selLbl)+' · '+due.length+' Gebiete mit Restmüll</div>'+
@@ -1826,7 +1944,8 @@ document.addEventListener('click',function(e){
   var t=e.target.closest('[data-act]'); if(!t) return;
   var act=t.dataset.act, v=t.dataset.v, id=t.dataset.id;
 
-  if(act==='gps'){ stopGPSWatch(); S.draft.gpsState='wait'; S.draft.gpsTime=null; startGPSWatch(S.draft); toast('Standort wird neu ermittelt…'); }
+  if(act==='gps'||act==='neuorten'){ neuOrten(); }
+  else if(act==='neustart'){ neustartMitEntwurf(); }
   else if(act==='retake'){ S.draft.photoBlob=null; render(); }
   else if(act==='frak'){ S.draft.behaelter[+t.dataset.i].fraktion=v; render(); }
   else if(act==='vol'){ S.draft.behaelter[+t.dataset.i].volumen=parseInt(v,10); render(); }
@@ -1838,7 +1957,7 @@ document.addEventListener('click',function(e){
   else if(act==='mic'){ startMic(t); }
   else if(act==='dictate'){ focusNote(); toast('Jetzt das 🎤 auf deiner Tastatur drücken'); }
   else if(act==='clearpreset'){ S.draft.preset=null; S.draft.fromStop=false; render(); }
-  else if(act==='findco'){ lookupCompany(S.draft); }
+  else if(act==='findco'){ if(S.draft.preset) delete S.draft.preset._picked; lookupCompany(S.draft); }
   else if(act==='togglecands'){ S.draft.showCands=!S.draft.showCands; render(); }
   else if(act==='dpickco'){ pickDraftCompany(+t.dataset.i); }
   else if(act==='clearco'){                              // Firma+Adresse leeren, manuell weiter
@@ -2146,6 +2265,8 @@ async function tryGate(){
 /* ---------- Boot ---------- */
 async function boot(){
   S.draft=freshDraft();
+  await entwurfWiederherstellen();        // nach „App neu starten“: Erfassung samt Fotos zurück
+  try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}   // Browser soll die Fotos nicht wegräumen
   render();                               // sofort rendern – Erfassen läuft auch ohne DB
   try{ await openDB(); await loadLeads();
     render(); }
@@ -2159,7 +2280,7 @@ async function boot(){
   loadFahrplan().then(render);           // Fahrplan (Routen, Vorabend) für den Heute-Tab
   if(S.online){ processOutbox().then(function(){ syncAll(); }); }
   // offene Übertragungen regelmäßig nachsenden (alle 90 s), ohne Tipp-Eingaben zu stören
-  setInterval(function(){ if(ltOn() && S.online && S.leads.some(function(l){return l.sync_state==='pending';})) syncAll(); }, 90000);
+  setInterval(function(){ if(ltOn() && S.online && S.leads.some(function(l){return l.sync_state!=='synced';})) syncAll(); }, 90000);
 }
 
 if(localStorage.getItem('rss_unlocked')==='1'){

@@ -1,5 +1,5 @@
 /* RSS Akquise — Service Worker: App-Shell-Cache für Offline-Start */
-var CACHE = 'rss-akquise-v76';
+var CACHE = 'rss-akquise-v77';
 var SHELL = [
   './',
   './index.html',
@@ -8,7 +8,8 @@ var SHELL = [
   './data/gemeinden.json',
   './data/termine-index.json',
   './data/abfuhr-seevetal.json',
-  './data/fahrplan.json'
+  './data/fahrplan.json',
+  './data/firmen-stade.json'
 ];
 
 // Seite kann den wartenden Worker sofort aktivieren lassen
